@@ -17,7 +17,7 @@ on:
 
 env:
   CUDA_VERSION: '13.5'
-  BUILD_JOBS: '2'          # GitHub 托管 runner 为 4 vCPU，可按需调整
+  BUILD_JOBS: '4'          # GitHub 托管 runner 为 4 vCPU，可按需调整
   TARGETS: '120'            # 仅编译 sm_120 (Blackwell)
 
 jobs:
@@ -135,6 +135,17 @@ jobs:
           path: |
             build-ds4-cuda13/maya-ds4.exe
             build-ds4-cuda13/Release/maya-ds4.exe
+            chat.py
+            data
+            maya.py
+            maya.sh
+            README.md
+            README.zh-CN.md
+            serve
+            setup.py
+            setup.sh
+            START-MAYA.bat
+            tools
           if-no-files-found: error
 
       - name: Upload maya-ds4 DLLs
@@ -146,3 +157,31 @@ jobs:
             build-ds4-cuda13/*.dll
             build-ds4-cuda13/Release/*.dll
           if-no-files-found: warn
+
+      - name: Stage CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dst = 'runtime-dlls'
+          $bin = Join-Path $env:CUDA_PATH 'bin'
+          if (-not (Test-Path $bin)) { throw "CUDA bin not found: $bin" }
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          $patterns = @('cudart64_*.dll', 'cublas*.dll')
+          $found = @()
+          foreach ($p in $patterns) {
+            Get-ChildItem -Path $bin -Filter $p -File | ForEach-Object {
+              Copy-Item $_.FullName -Destination $dst -Force
+              $found += $_.Name
+            }
+          }
+          if ($found.Count -eq 0) { throw "no CUDA runtime DLLs matched in $bin" }
+          Write-Host "staged ($($found.Count)): $($found -join ', ')"
+
+      - name: Upload CUDA runtime DLLs
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-ds4-windows-cuda13.5-cudart-cublas
+          path: runtime-dlls
+          if-no-files-found: error
+          retention-days: 30          
