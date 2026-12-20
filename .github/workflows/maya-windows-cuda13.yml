@@ -15,6 +15,11 @@ on:
         type: choice
         options: ["120", "100", "90", "86", "80"]
         default: "120"
+      build_jobs:
+        description: "Parallel compile jobs (GitHub windows runner has only 7 GB RAM; CUDA needs low parallelism)"
+        type: choice
+        options: ["2", "1", "4"]
+        default: "2"
   push:
     branches: ["main"]
   pull_request:
@@ -31,13 +36,18 @@ jobs:
   build:
     name: Windows CUDA ${{ inputs.cuda_version || '13.5' }} sm_${{ inputs.cuda_arch || '120' }}
     runs-on: windows-2022
-    timeout-minutes: 120
+    # Lower parallelism avoids OOM but takes longer; 180 min leaves headroom.
+    timeout-minutes: 180
     permissions:
       contents: read
       actions: write   # upload-artifact
     env:
       CUDA_VERSION: ${{ inputs.cuda_version || '13.5' }}
       TARGETS: ${{ inputs.cuda_arch || '120' }}
+      # GitHub-hosted windows-2022 has only 7 GB RAM. ptxas/cicc on large .cu files
+      # (glm_prefill.cu) can eat 2-3 GB each; 4-way parallel gets OOM-killed with no
+      # compiler error (only warnings, then "ninja: build stopped: subcommand failed").
+      BUILD_JOBS: ${{ inputs.build_jobs || '2' }}
 
     steps:
       # `runner` context is NOT available in job-level `env` (only in step-level).
@@ -131,7 +141,7 @@ jobs:
             -DMAYA_ENABLE_CUDA=ON -DMAYA_ENABLE_HIP=OFF -DMAYA_ENABLE_SYCL=OFF ^
             -DMAYA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES=%TARGETS%
           if errorlevel 1 exit /b 1
-          cmake --build "%BDIR%" --parallel 4 ^
+          cmake --build "%BDIR%" --parallel %BUILD_JOBS% ^
             --target maya maya-ds4 maya-hy4 maya-ik2 maya-ling maya-mm3 maya-qwen4moe
           if errorlevel 1 exit /b 1
           for %%E in (maya maya-ds4 maya-hy4 maya-ik2 maya-ling maya-mm3 maya-qwen4moe) do (
