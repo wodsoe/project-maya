@@ -15,6 +15,9 @@ on:
       - '.github/workflows/build-maya-ds4-windows-cuda13.yml'
   workflow_dispatch:
 
+env:
+  CUDA_VERSION: '13.5'
+
 jobs:
   build-ds4-cuda13:
     runs-on: windows-2022
@@ -29,49 +32,112 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install CUDA 13.5 Toolkit
-        uses: mjun0812/setup-cuda@v1
-        with:
-          version: '13.5'
-          method: 'network'
+      # —— 你提供的精确安装脚本 ——
+      - name: Resolve CUDA redist versions
+        run: |
+          $v = $env:CUDA_VERSION
+          $map = @{
+            '13.5' = @{ crt='13.5.37'; cudart='13.5.37'; nvcc='13.5.37'; nvvm='13.5.37'; cccl='13.3.5.0.6'; cublas='13.5.1.27' }
+          }
+          if (-not $map.ContainsKey($v)) { throw "no pinned versions for CUDA $v" }
+          $m = $map[$v]
+          "CUDA_CRT_VER=$($m.crt)"       | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_CUDART_VER=$($m.cudart)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_NVCC_VER=$($m.nvcc)"     | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_NVVM_VER=$($m.nvvm)"     | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_CCCL_VER=$($m.cccl)"     | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_CUBLAS_VER=$($m.cublas)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+        shell: pwsh
+
+      - name: Install CUDA ${{ env.CUDA_VERSION }} (NVIDIA redist archives)
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$env:CUDA_VERSION"
+          $null = New-Item -ItemType Directory -Force -Path $dir
+          choco install unzip -y --no-progress
+          $dl = Join-Path $env:RUNNER_TEMP 'cuda-archives'
+          $null = New-Item -ItemType Directory -Force -Path $dl
+          $archives = @(
+            "cuda_crt/$env:CUDA_CRT_VER"
+            "cuda_cudart/$env:CUDA_CUDART_VER"
+            "cuda_nvcc/$env:CUDA_NVCC_VER"
+            "libnvvm/$env:CUDA_NVVM_VER"
+            "cccl/$env:CUDA_CCCL_VER"
+            "libcublas/$env:CUDA_CUBLAS_VER"
+          )
+          $unpacked = @()
+          foreach ($a in $archives) {
+            $name, $ver = $a.Split('/')
+            $base = "$name-windows-x86_64-$ver-archive"
+            $url = "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$base.zip"
+            Write-Host "downloading $url"
+            curl.exe --fail --silent --show-error --location --retry 5 --retry-delay 5 --output "$dl\$base.zip" $url
+            if ($LASTEXITCODE -ne 0) { throw "download of $base.zip failed (curl exit $LASTEXITCODE)" }
+            $unpacked += $base
+          }
+          Push-Location $dl
+          unzip -q '*.zip' -d $dir
+          if ($LASTEXITCODE -ne 0) { throw "unzip failed (exit $LASTEXITCODE)" }
+          Pop-Location
+          foreach ($base in $unpacked) {
+            xcopy "$dir\$base\*" $dir /E /I /H /Y /Q
+            if ($LASTEXITCODE -ne 0) { throw "xcopy of $base failed (exit $LASTEXITCODE)" }
+          }
+          Remove-Item -LiteralPath $dl -Recurse -Force
+          "$dir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $cv = $env:CUDA_VERSION.Replace('.', '_')
+          "CUDA_PATH_V$cv=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$dir\bin\nvcc.exe" --version
+        shell: pwsh
 
       - name: Install Ninja
         run: choco install ninja -y
 
-      - name: Verify CUDA and Ninja
+      # —— 关键：初始化 MSVC 环境，解决 cl.exe 找不到的问题 ——
+      - name: Initialize MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Verify compilers
         run: |
+          cl
           nvcc --version
           ninja --version
         shell: pwsh
 
-      - name: Configure CMake for maya-ds4 (CUDA 13.5, sm_120 only)
+      - name: Configure CMake for maya-ds4 (CUDA 13.5, sm_120a)
         run: |
           cmake -B build-ds4-cuda13 -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
             -DMAYA_ENABLE_CUDA=ON `
-            -DCMAKE_CUDA_ARCHITECTURES="120"
+            -DCMAKE_CUDA_ARCHITECTURES="120a"
         shell: pwsh
 
       - name: Build maya-ds4 target
-        run: cmake --build build-ds4-cuda13 --target maya-ds4 --config Release
+        run: cmake --build build-ds4-cuda13 --target maya-ds4
         shell: pwsh
 
-      # —— 产物 1：可执行文件（不包含 DLL）——
       - name: Upload maya-ds4 executable
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: maya-ds4-windows-cuda13.5-exe
           path: |
-            build-ds4-cuda13/**/maya-ds4.exe
+            build-ds4-cuda13/maya-ds4.exe
+            build-ds4-cuda13/Release/maya-ds4.exe
           if-no-files-found: error
 
-      # —— 产物 2：DLL 单独打包 ——
       - name: Upload maya-ds4 DLLs
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: maya-ds4-windows-cuda13.5-dll
           path: |
-            build-ds4-cuda13/**/*.dll
+            build-ds4-cuda13/*.dll
+            build-ds4-cuda13/Release/*.dll
           if-no-files-found: warn
