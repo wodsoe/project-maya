@@ -1,0 +1,77 @@
+name: Build maya-ds4 Windows CUDA 13.5
+
+on:
+  push:
+    branches: [ main, qwen4moe ]
+    paths:
+      - 'src/ds4/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/build-maya-ds4-windows-cuda13.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'src/ds4/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/build-maya-ds4-windows-cuda13.yml'
+  workflow_dispatch:
+
+jobs:
+  build-ds4-cuda13:
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install CUDA 13.5 Toolkit
+        uses: mjun0812/setup-cuda@v1
+        with:
+          version: '13.5'
+          method: 'network'
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Verify CUDA and Ninja
+        run: |
+          nvcc --version
+          ninja --version
+        shell: pwsh
+
+      - name: Configure CMake for maya-ds4 (CUDA 13.5, sm_120 only)
+        run: |
+          cmake -B build-ds4-cuda13 -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DMAYA_ENABLE_CUDA=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="120"
+        shell: pwsh
+
+      - name: Build maya-ds4 target
+        run: cmake --build build-ds4-cuda13 --target maya-ds4 --config Release
+        shell: pwsh
+
+      # —— 产物 1：可执行文件（不包含 DLL）——
+      - name: Upload maya-ds4 executable
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-ds4-windows-cuda13.5-exe
+          path: |
+            build-ds4-cuda13/**/maya-ds4.exe
+          if-no-files-found: error
+
+      # —— 产物 2：DLL 单独打包 ——
+      - name: Upload maya-ds4 DLLs
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-ds4-windows-cuda13.5-dll
+          path: |
+            build-ds4-cuda13/**/*.dll
+          if-no-files-found: warn
