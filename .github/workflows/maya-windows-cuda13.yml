@@ -38,9 +38,17 @@ jobs:
     env:
       CUDA_VERSION: ${{ inputs.cuda_version || '13.5' }}
       TARGETS: ${{ inputs.cuda_arch || '120' }}
-      BDIR: ${{ runner.temp }}\build-maya-cuda13
 
     steps:
+      # `runner` context is NOT available in job-level `env` (only in step-level).
+      # Use the RUNNER_TEMP environment variable and export BDIR via GITHUB_ENV so
+      # every later step (cmd + pwsh) can read it as %BDIR% / $env:BDIR.
+      - name: Set build directory
+        run: |
+          $bdir = Join-Path $env:RUNNER_TEMP 'build-maya-cuda13'
+          "BDIR=$bdir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "BDIR=$bdir"
+
       - uses: actions/checkout@v4
 
       # ---- pick pinned redist versions for the chosen CUDA 13.x ----
