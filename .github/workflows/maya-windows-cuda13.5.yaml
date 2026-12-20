@@ -17,6 +17,8 @@ on:
 
 env:
   CUDA_VERSION: '13.5'
+  BUILD_JOBS: '4'          # GitHub 托管 runner 为 4 vCPU，可按需调整
+  TARGETS: '120'            # 仅编译 sm_120 (Blackwell)
 
 jobs:
   build-ds4-cuda13:
@@ -32,7 +34,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      # —— 你提供的精确安装脚本 ——
+      # —— 你提供的精确 CUDA 13.5 安装脚本 ——
       - name: Resolve CUDA redist versions
         run: |
           $v = $env:CUDA_VERSION
@@ -95,33 +97,29 @@ jobs:
       - name: Install Ninja
         run: choco install ninja -y
 
-      # —— 关键：初始化 MSVC 环境，解决 cl.exe 找不到的问题 ——
-      - name: Initialize MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Verify compilers
+      # —— 使用你提供的 cmd 脚本进行配置与构建 ——
+      - name: Configure and Build maya-ds4 (MSVC + nvcc)
+        shell: cmd
         run: |
-          cl
-          nvcc --version
-          ninja --version
-        shell: pwsh
+          setlocal
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (echo VS 2022 Build Tools not found & exit /b 1)
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
 
-      - name: Configure CMake for maya-ds4 (CUDA 13.5, sm_120a)
-        run: |
-          cmake -B build-ds4-cuda13 -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER=cl `
-            -DCMAKE_CXX_COMPILER=cl `
-            -DMAYA_ENABLE_CUDA=ON `
-            -DCMAKE_CUDA_ARCHITECTURES="120a"
-        shell: pwsh
+          cmake -S . -B build-ds4-cuda13 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DMAYA_ENABLE_CUDA=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES=%TARGETS%
+          if errorlevel 1 exit /b 1
 
-      - name: Build maya-ds4 target
-        run: cmake --build build-ds4-cuda13 --target maya-ds4
-        shell: pwsh
+          cmake --build build-ds4-cuda13 --parallel %BUILD_JOBS% --target maya-ds4
+          if errorlevel 1 exit /b 1
 
+          if not exist "build-ds4-cuda13\maya-ds4.exe" (
+            echo maya-ds4.exe missing & exit /b 1
+          )
+
+      # —— 产物上传：exe 与 DLL 分开 ——
       - name: Upload maya-ds4 executable
         if: success()
         uses: actions/upload-artifact@v4
