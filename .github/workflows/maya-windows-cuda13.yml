@@ -1,0 +1,176 @@
+# Project Maya - Windows x64, CUDA 13.x, MSVC, 7 engines
+# 放到仓库的 .github/workflows/maya-windows-cuda13.yml
+name: maya-windows-cuda13
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_version:
+        description: "CUDA 13.x version"
+        type: choice
+        options: ["13.5", "13.0", "13.1"]
+        default: "13.5"
+      cuda_arch:
+        description: "CUDA architecture (sm_XX)"
+        type: choice
+        options: ["120", "100", "90", "86", "80"]
+        default: "120"
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: Windows CUDA ${{ inputs.cuda_version || '13.5' }} sm_${{ inputs.cuda_arch || '120' }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write   # upload-artifact
+    env:
+      CUDA_VERSION: ${{ inputs.cuda_version || '13.5' }}
+      TARGETS: ${{ inputs.cuda_arch || '120' }}
+      BDIR: ${{ runner.temp }}\build-maya-cuda13
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---- pick pinned redist versions for the chosen CUDA 13.x ----
+      - name: Resolve CUDA redist versions
+        run: |
+          $v = $env:CUDA_VERSION
+          # Exact redist package versions verified against developer.download.nvidia.com/compute/cuda/redist (windows-x86_64).
+          # Components version independently; each value below is a real published archive.
+          $map = @{
+            '13.5' = @{ crt='13.5.37'; cudart='13.5.37'; nvcc='13.5.37'; nvvm='13.5.37'; cccl='13.3.5.0.6'; cublas='13.5.1.27' }
+            '13.1' = @{ crt='13.1.115'; cudart='13.1.80'; nvcc='13.1.115'; nvvm='13.1.115'; cccl='13.3.5.0.6'; cublas='13.1.1.3' }
+            '13.0' = @{ crt='13.0.88'; cudart='13.0.88'; nvcc='13.0.88'; nvvm='13.0.88'; cccl='13.3.5.0.6'; cublas='13.0.2.14' }
+          }
+          if (-not $map.ContainsKey($v)) { throw "no pinned versions for CUDA $v" }
+          $m = $map[$v]
+          "CUDA_CRT_VER=$($m.crt)"       | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_CUDART_VER=$($m.cudart)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_NVCC_VER=$($m.nvcc)"     | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_NVVM_VER=$($m.nvvm)"     | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_CCCL_VER=$($m.cccl)"     | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_CUBLAS_VER=$($m.cublas)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "CUDA $v pinned: crt=$($m.crt) cudart=$($m.cudart) nvcc=$($m.nvcc) nvvm=$($m.nvvm) cccl=$($m.cccl) cublas=$($m.cublas)"
+
+      # ---- install CUDA 13.x from NVIDIA's redistributable archives (the way llama.cpp's Windows CI does) ----
+      - name: Install CUDA ${{ env.CUDA_VERSION }} (NVIDIA redist archives)
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$env:CUDA_VERSION"
+          $null = New-Item -ItemType Directory -Force -Path $dir
+          choco install unzip -y --no-progress
+          $dl = Join-Path $env:RUNNER_TEMP 'cuda-archives'
+          $null = New-Item -ItemType Directory -Force -Path $dl
+          $archives = @(
+            "cuda_crt/$env:CUDA_CRT_VER"
+            "cuda_cudart/$env:CUDA_CUDART_VER"
+            "cuda_nvcc/$env:CUDA_NVCC_VER"
+            "libnvvm/$env:CUDA_NVVM_VER"
+            "cccl/$env:CUDA_CCCL_VER"
+            "libcublas/$env:CUDA_CUBLAS_VER"
+          )
+          $unpacked = @()
+          foreach ($a in $archives) {
+            $name, $ver = $a.Split('/')
+            $base = "$name-windows-x86_64-$ver-archive"
+            $url = "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$base.zip"
+            Write-Host "downloading $url"
+            curl.exe --fail --silent --show-error --location --retry 5 --retry-delay 5 --output "$dl\$base.zip" $url
+            if ($LASTEXITCODE -ne 0) { throw "download of $base.zip failed (curl exit $LASTEXITCODE)" }
+            $unpacked += $base
+          }
+          Push-Location $dl
+          unzip -q '*.zip' -d $dir
+          if ($LASTEXITCODE -ne 0) { throw "unzip failed (exit $LASTEXITCODE)" }
+          Pop-Location
+          foreach ($base in $unpacked) {
+            xcopy "$dir\$base\*" $dir /E /I /H /Y /Q
+            if ($LASTEXITCODE -ne 0) { throw "xcopy of $base failed (exit $LASTEXITCODE)" }
+          }
+          Remove-Item -LiteralPath $dl -Recurse -Force
+          "$dir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $cv = $env:CUDA_VERSION.Replace('.', '_')
+          "CUDA_PATH_V$cv=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$dir\bin\nvcc.exe" --version
+
+      - name: Ninja
+        run: choco install ninja --no-progress
+
+      # ---- configure + build with MSVC x64 ----
+      - name: Build 7 engines (MSVC + nvcc)
+        shell: cmd
+        run: |
+          setlocal
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (echo VS 2022 Build Tools not found & exit /b 1)
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake -S . -B "%BDIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DMAYA_ENABLE_CUDA=ON -DMAYA_ENABLE_HIP=OFF -DMAYA_ENABLE_SYCL=OFF ^
+            -DMAYA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES=%TARGETS%
+          if errorlevel 1 exit /b 1
+          cmake --build "%BDIR%" --parallel 4 ^
+            --target maya maya-ds4 maya-hy4 maya-ik2 maya-ling maya-mm3 maya-qwen4moe
+          if errorlevel 1 exit /b 1
+          for %%E in (maya maya-ds4 maya-hy4 maya-ik2 maya-ling maya-mm3 maya-qwen4moe) do (
+            if not exist "%BDIR%\%%E.exe" (echo %%E.exe missing & exit /b 1)
+          )
+
+      # ---- package: exe + official runtime files, NO CUDA/VC++ DLL (by request) ----
+      - name: Package (no CUDA/VC++ DLL)
+        id: package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'maya-release'
+          $build = Join-Path $out 'build'
+          $null = New-Item -ItemType Directory -Force -Path $build
+          $exes = @('maya','maya-ds4','maya-hy4','maya-ik2','maya-ling','maya-mm3','maya-qwen4moe')
+          foreach ($e in $exes) { Copy-Item -LiteralPath (Join-Path $env:BDIR "$e.exe") -Destination $build }
+          foreach ($f in @('maya.py','setup.py','chat.py','maya.sh','setup.sh','START-MAYA.bat','README.md','README.zh-CN.md','LICENSE')) {
+            if (Test-Path -LiteralPath $f) { Copy-Item -LiteralPath $f -Destination $out }
+          }
+          foreach ($d in @('serve','tools','data')) {
+            if (Test-Path -LiteralPath $d) { Copy-Item -LiteralPath $d -Destination $out -Recurse }
+          }
+          $stamp = @{
+            src = 'github-actions'; archs = @([int]$env:TARGETS); backend = 'cuda'
+            cuda = $env:CUDA_VERSION; host_compiler = 'cl'; date = (Get-Date -Format 'yyyy-MM-dd')
+            targets = $exes
+          } | ConvertTo-Json -Depth 4
+          $stamp | Out-File -FilePath (Join-Path $build 'MAYA-BUILD.json') -Encoding utf8
+          $zip = Join-Path $env:RUNNER_TEMP "maya-windows-cuda$($env:CUDA_VERSION)-sm$($env:TARGETS).zip"
+          Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip -CompressionLevel Optimal
+          "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-windows-cuda${{ env.CUDA_VERSION }}-sm${{ env.TARGETS }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          $exe = Join-Path $env:BDIR 'maya-ds4.exe'
+          if (Test-Path -LiteralPath $exe) {
+            $mb = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 1)
+            Add-Content $env:GITHUB_STEP_SUMMARY "**OK**: 7 engines built, maya-ds4.exe $mb MB [windows-2022, MSVC, CUDA $env:CUDA_VERSION, sm_$env:TARGETS]"
+          } else {
+            Add-Content $env:GITHUB_STEP_SUMMARY "**FAILED**: maya-ds4.exe not produced [CUDA $env:CUDA_VERSION, sm_$env:TARGETS]"
+          }
