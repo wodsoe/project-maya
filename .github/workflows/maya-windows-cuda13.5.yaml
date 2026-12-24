@@ -114,15 +114,15 @@ jobs:
           call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
           if errorlevel 1 exit /b 1
 
-          cmake -S . -B build-ds4-cuda13 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
             -DMAYA_ENABLE_CUDA=ON ^
             -DCMAKE_CUDA_ARCHITECTURES=%TARGETS%
           if errorlevel 1 exit /b 1
 
-          cmake --build build-ds4-cuda13 --parallel %BUILD_JOBS% --target maya-ds4
+          cmake --build build --parallel %BUILD_JOBS% --target maya-ds4
           if errorlevel 1 exit /b 1
 
-          if not exist "build-ds4-cuda13\maya-ds4.exe" (
+          if not exist "build\maya-ds4.exe" (
             echo maya-ds4.exe missing & exit /b 1
           )
 
@@ -133,8 +133,8 @@ jobs:
         with:
           name: maya-ds4-windows-cuda13.5-exe
           path: |
-            build-ds4-cuda13/maya-ds4.exe
-            build-ds4-cuda13/Release/maya-ds4.exe
+            build/maya-ds4.exe
+            build/Release/maya-ds4.exe
             chat.py
             data
             maya.py
@@ -155,8 +155,8 @@ jobs:
         with:
           name: maya-ds4-windows-cuda13.5-dll
           path: |
-            build-ds4-cuda13/*.dll
-            build-ds4-cuda13/Release/*.dll
+            build/*.dll
+            build/Release/*.dll
           if-no-files-found: warn
 
       - name: Stage CUDA runtime DLLs
