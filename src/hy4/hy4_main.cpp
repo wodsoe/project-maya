@@ -95,6 +95,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -110,6 +111,23 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
@@ -513,6 +531,7 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_budget") r.think_budget = std::atoll(v.c_str());
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
+        else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
         else if (k == "rid") r.rid = std::atoi(v.c_str());   // (PR2) --parallel: every request's line carries its id
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         // (keys this engine does not use are taken and ignored)
@@ -697,34 +716,92 @@ inline float exp_neg(float x) {   // x <= 0
 struct Weights {
     int top = 0;
     double z = 0;
-    std::vector<float> e;
+    float m = 0, inv_t = 1.0f, cut = 0;
+    const float* rptr = nullptr;
+    std::vector<int> idx;
+    std::vector<float> wt;
     void of(const float* row, int V, float temperature, int top_known = -1) {
         top = top_known >= 0 ? top_known : argmax(row, V);
-        e.resize((size_t) V);
-        const float m = row[top], it = 1.0f / temperature;
-        float* w = e.data();
-        for (int i = 0; i < V; ++i) w[i] = exp_neg((row[i] - m) * it);
-        float part[16] = {0};
-        int i = 0;
-        for (; i + 16 <= V; i += 16)
-            for (int j = 0; j < 16; ++j) part[j] += w[i + j];
+        rptr = row;
+        m = row[top];
+        inv_t = 1.0f / temperature;
+        // exp(-28) = 6.9e-13 (below F32 precision): skip the ~99.5% of vocab with negligible probability mass
+        cut = m - 28.0f * temperature;
+        idx.clear();
+        wt.clear();
         double sz = 0;
-        for (int j = 0; j < 16; ++j) sz += part[j];
-        for (; i < V; ++i) sz += w[i];
+        int i = 0;
+#if defined(__AVX2__)
+        const __m256 vcut = _mm256_set1_ps(cut);
+        for (; i + 32 <= V; i += 32) {
+            const int m0 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i), vcut, _CMP_GE_OQ));
+            const int m1 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i + 8), vcut, _CMP_GE_OQ));
+            const int m2 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i + 16), vcut, _CMP_GE_OQ));
+            const int m3 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i + 24), vcut, _CMP_GE_OQ));
+            unsigned mask = (unsigned) m0 | ((unsigned) m1 << 8) | ((unsigned) m2 << 16) | ((unsigned) m3 << 24);
+            while (mask) {
+#if defined(_MSC_VER)
+                unsigned long b_ul = 0;
+                _BitScanForward(&b_ul, mask);
+                const int b = (int) b_ul;
+#else
+                const int b = __builtin_ctz(mask);
+#endif
+                mask &= mask - 1u;
+                const int id = i + b;
+                const float e = exp_neg((row[id] - m) * inv_t);
+                idx.push_back(id);
+                wt.push_back(e);
+                sz += (double) e;
+            }
+        }
+#else
+        for (; i + 16 <= V; i += 16) {
+            int any = 0;
+            for (int j = 0; j < 16; ++j) any |= (row[i + j] >= cut);
+            if (!any) continue;
+            for (int j = 0; j < 16; ++j) {
+                const float v = row[i + j];
+                if (v >= cut) {
+                    const float e = exp_neg((v - m) * inv_t);
+                    idx.push_back(i + j);
+                    wt.push_back(e);
+                    sz += (double) e;
+                }
+            }
+        }
+#endif
+        for (; i < V; ++i) {
+            const float v = row[i];
+            if (v >= cut) {
+                const float e = exp_neg((v - m) * inv_t);
+                idx.push_back(i);
+                wt.push_back(e);
+                sz += (double) e;
+            }
+        }
         z = sz;
     }
-    double p(int t) const { return e[(size_t) t] / z; }
+    double p(int t) const {
+        const float v = rptr[t];
+        if (v < cut) return 0.0;
+        return (double) exp_neg((v - m) * inv_t) / z;
+    }
     // a draw (u in [0, 1)), without `skip` (renormalised; -1: none)
     int draw(double u, int skip = -1) const {
-        double tot = z - (skip >= 0 ? e[(size_t) skip] : 0.0);
+        double skip_w = 0.0;
+        if (skip >= 0 && rptr[skip] >= cut) skip_w = (double) exp_neg((rptr[skip] - m) * inv_t);
+        double tot = z - skip_w;
         if (!(tot > 0)) return top;
         double target = u * tot, acc = 0;
         int last = top;
-        for (int i = 0; i < (int) e.size(); ++i) {
-            if (i == skip) continue;
-            acc += e[(size_t) i];
-            last = i;
-            if (acc > target) return i;
+        const size_t n = idx.size();
+        for (size_t k = 0; k < n; ++k) {
+            const int id = idx[k];
+            if (id == skip) continue;
+            acc += (double) wt[k];
+            last = id;
+            if (acc > target) return id;
         }
         return last;
     }
@@ -732,6 +809,9 @@ struct Weights {
 inline bool plain_sampling(const mm3::sample::Req& r) {
     return r.temperature > 0.0f && !mm3::sample::penalised(r) && !(r.top_k > 0) && !(r.top_p < 1.0f) &&
            !(r.min_p > 0.0f);
+}
+inline bool greedy_top(const mm3::sample::Req& r) {
+    return !(r.temperature > 0.0f) && !mm3::sample::penalised(r);
 }
 
 // The copy drafts (--lookup on|off, on; HY4_LOOKUP=0 off): where an answer repeats text it has seen - its prompt or
@@ -881,6 +961,7 @@ struct Slots {
         int64_t keep = 0;                            // (its rings' rows: positions [n - keep, n))
         std::shared_ptr<std::vector<uint8_t>> data;  // (RAM; null: the file)
         std::vector<Held> pics;
+        bool ablated = false;
     };
     static constexpr uint64_t kMeta = 0x3154454d34594855ull;   // "UHY4MET1"
     hy4::Model& m;
@@ -892,7 +973,7 @@ struct Slots {
     std::string dir;
     std::vector<Slot> list;
     uint64_t clock = 0, seq = 0;
-    std::string id;   // (the model's slot identity, once)
+    std::string id_plain, id_abl;   // (the model's slot identities: plain and ablated)
 
     explicit Slots(hy4::Model& model) : m(model) {}
 
@@ -937,11 +1018,12 @@ struct Slots {
 
     // the .meta beside a .bin: what choosing a slot needs (its tokens, its rings' rows, its pictures) without its rows
     bool meta_write(const std::string& path, const Slot& s) const {
+        const std::string& sid = s.ablated ? id_abl : id_plain;
         std::vector<uint8_t> b;
         auto put = [&](uint64_t v) { b.insert(b.end(), (uint8_t*) &v, (uint8_t*) &v + 8); };
         put(kMeta);
-        put(id.size());
-        b.insert(b.end(), id.begin(), id.end());
+        put(sid.size());
+        b.insert(b.end(), sid.begin(), sid.end());
         put(s.bytes);
         put(s.tokens.size());
         b.insert(b.end(), (const uint8_t*) s.tokens.data(), (const uint8_t*) (s.tokens.data() + s.tokens.size()));
@@ -973,9 +1055,11 @@ struct Slots {
             return true;
         };
         uint64_t magic = 0, idn = 0, nt = 0, kp = 0, np = 0;
-        if (!get(magic) || magic != kMeta || !get(idn) || off + idn > b.size() ||
-            std::string((const char*) b.data() + off, (size_t) idn) != id)
-            return false;
+        if (!get(magic) || magic != kMeta || !get(idn) || off + idn > b.size()) return false;
+        const std::string sid((const char*) b.data() + off, (size_t) idn);
+        if (sid == id_plain) s.ablated = false;
+        else if (!id_abl.empty() && sid == id_abl) s.ablated = true;
+        else return false;
         off += (size_t) idn;
         if (!get(s.bytes) || !get(nt) || nt == 0 || (int64_t) nt > m.max_ctx() || off + 4 * nt > b.size()) return false;
         s.tokens.assign((size_t) nt, 0);
@@ -1059,7 +1143,8 @@ struct Slots {
             note("the folder " + dir + " cannot be made: conversations are not kept");
             return;
         }
-        id = m.slot_identity();
+        id_plain = m.slot_identity_for(false);
+        id_abl = m.ablate_loaded() ? m.slot_identity_for(true) : std::string();
         struct Found {
             std::filesystem::file_time_type t;
             Slot s;
@@ -1134,8 +1219,9 @@ struct Slots {
         uint64_t idn = 0, kp = 0;
         std::memcpy(&idn, buf->data() + 8, 8);
         std::memcpy(&kp, buf->data() + 16 + idn + 8, 8);
+        const bool cur_abl = m.ablating();
         for (size_t i = list.size(); i-- > 0;)   // (the older states this one continues: superseded)
-            if (list[i].tokens.size() <= state.size() &&
+            if (list[i].ablated == cur_abl && list[i].tokens.size() <= state.size() &&
                 std::equal(list[i].tokens.begin(), list[i].tokens.end(), state.begin()))
                 drop(i);
         Slot s;
@@ -1144,6 +1230,7 @@ struct Slots {
         s.used = ++clock;
         s.keep = (int64_t) kp;
         s.data = buf;
+        s.ablated = cur_abl;
         for (const Held& h : held)
             if (h.start < (long long) state.size()) s.pics.push_back(h);
         list.push_back(std::move(s));
@@ -1166,14 +1253,15 @@ struct Slots {
     // the kept conversation this prompt continues the furthest - past `floor` (what the caches' own conversation gives
     // it) - into the caches: its usable length (state and held then its own; 0: none taken, the caches as they were;
     // lost: a load that failed and left the caches empty)
-    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, size_t floor, std::vector<int>& state,
-                std::vector<Held>& held, bool& dirty, bool& lost) {
+    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, bool want_abl, size_t floor,
+                std::vector<int>& state, std::vector<Held>& held, bool& dirty, bool& lost) {
         lost = false;
         if (!on || ids.size() < 2) return 0;
         const int64_t back = 511;   // (the window a forward reads before it: Model::resumable's)
         size_t best = list.size(), len = floor;
         for (size_t i = 0; i < list.size(); ++i) {
             const Slot& s = list[i];
+            if (s.ablated != want_abl) continue;
             const size_t n = s.tokens.size(), lim = std::min(n, ids.size() - 1);
             size_t c = 0;
             while (c < lim && s.tokens[c] == ids[c]) ++c;
@@ -1312,6 +1400,7 @@ struct ConvState {
     std::vector<int>   state;                 // :1273 the tokens in the caches, positions 0 ..
     std::vector<Held>  held;                  // :1275 the pictures in the caches
     bool               dirty = false;        // :1274 caches' conversation changed since put/take
+    bool               ablated = false;      // whether `state` in the caches was computed with ablation on
     Req                r;                     // :1302 this request
     std::vector<Pic>   pics;                  // :1308 this request's pictures
     std::string        err;                   // :1286 cross-stage scratch error string (per slot at N>1)
@@ -1383,7 +1472,7 @@ static void begin_decode(ConvState& cs, hy4::Model& m, std::vector<float>& lg,
 // Returns true to go on to decode, false when the request was finished early (ERR/cancel).
 enum PrefillStep { PF_OK = 1, PF_EARLY = 0 };
 static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
-                         std::vector<float>& lg, std::string& err) {
+                         std::vector<float>& lg, std::string& err, bool abl_default = false) {
     // aliases: bind every ConvState field to its original local name (body stays verbatim)
     std::vector<int>&  state  = cs.state;
     std::vector<Held>& held   = cs.held;
@@ -1396,23 +1485,28 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
     bool&              ok     = cs.ok;
     bool&              cancel = cs.cancel;
         t0 = now() * 1e3;
+        const bool want_abl = m.ablate_loaded() && (r.ablate >= 0 ? r.ablate != 0 : abl_default);
+        const bool abl_changed = m.ablate_loaded() && !state.empty() && want_abl != cs.ablated;
         // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
         from = 0;
-        while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
-        // (a picture before `from` in either the state or the request must be in both, at the same place)
-        for (const Held& q : held)
-            if (q.start < (long long) from &&
-                std::none_of(pics.begin(), pics.end(), [&](const Pic& x) { return x.start == q.start && x.hash == q.hash; }))
-                from = (size_t) q.start;
-        for (const Pic& x : pics)
-            if (x.start < (long long) from &&
-                std::none_of(held.begin(), held.end(), [&](const Held& q) { return x.start == q.start && x.hash == q.hash; }))
-                from = (size_t) x.start;
+        if (!abl_changed) {
+            while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
+            // (a picture before `from` in either the state or the request must be in both, at the same place)
+            for (const Held& q : held)
+                if (q.start < (long long) from &&
+                    std::none_of(pics.begin(), pics.end(), [&](const Pic& x) { return x.start == q.start && x.hash == q.hash; }))
+                    from = (size_t) q.start;
+            for (const Pic& x : pics)
+                if (x.start < (long long) from &&
+                    std::none_of(held.begin(), held.end(), [&](const Held& q) { return x.start == q.start && x.hash == q.hash; }))
+                    from = (size_t) x.start;
+        }
         // (MAYA_HY4_SLOT_KEEP: a prompt that does not continue the caches' conversation sets it aside - before a restore
         //  point changes the rings -, and the kept one it continues the furthest - further than the caches' own or the
         //  restore point - is taken back: only its new tokens are read)
-        const bool slot_switch = slots.on && !(!state.empty() && from == state.size() && state.size() < r.ids.size());
+        const bool slot_switch = slots.on && (abl_changed || !(!state.empty() && from == state.size() && state.size() < r.ids.size()));
         if (slot_switch) slots.put(state, held, dirty);
+        m.set_ablate(want_abl);
         if (from > 0 && !m.resumable((int64_t) from)) {   // (the windows before it gone: a restore point, else from 0)
             const size_t shared = from;
             const int64_t at = m.restore(r.ids.data(), (int64_t) from, err);
@@ -1428,10 +1522,11 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             std::vector<Held> want;
             for (const Pic& x : pics) want.push_back({x.start, x.hash});
             bool lost = false;
-            const size_t back = slots.take(r.ids, want, from, state, held, dirty, lost);
+            const size_t back = slots.take(r.ids, want, want_abl, from, state, held, dirty, lost);
             if (back > 0) from = back;
             else if (lost) from = 0;
         }
+        cs.ablated = want_abl;
         state.resize(from);
         held.clear();
         {
@@ -1553,9 +1648,16 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
         static const bool lk_log = std::getenv("HY4_LOOKUP_LOG") != nullptr;   // (debugging: a line a step)
         // (PR2-2b) keep lgw local (pin/unpin exactly once per request, as the baseline). Hoisting it changed
         // pin lifetime and perturbed cross-request draft behaviour; restore the byte-identical path.
-        const int win_rows = std::max(spec ? n_draft + n_more + 1 : 0, lk.on ? lk.cap_max + 1 : 0);
+        static const bool gpu_samp_on = !(std::getenv("HY4_GPU_SAMPLE") && std::atoi(std::getenv("HY4_GPU_SAMPLE")) == 0);
+        const bool skip_lg = greedy_top(r) && m.has_row_top();
+        const bool gpu_samp = !skip_lg && gpu_samp_on && plain_sampling(r) && m.has_row_sample();
+        const bool gpu_topk = !skip_lg && !gpu_samp && gpu_samp_on && r.temperature > 0.0f &&
+                              !mm3::sample::penalised(r) && r.top_k > 0 && r.top_k <= 64 && m.has_row_sample();
+        const bool no_lg = skip_lg || gpu_samp || gpu_topk;
+        const int win_rows = no_lg ? 0 : std::max(spec ? n_draft + n_more + 1 : 0, lk.on ? lk.cap_max + 1 : 0);
         std::vector<float> lgw((size_t) win_rows * m.vocab());
-        Unpin lgw_unpin{lgw.data(), hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float))};
+        Unpin lgw_unpin{lgw.data(), win_rows > 0 && hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float))};
+        std::vector<std::pair<int, float>> gpu_cands;
         std::string fail;
         // one token out: false when the answer ends with it (an end token, max_new, the context)
         auto emit = [&](int t) -> bool {
@@ -1601,13 +1703,32 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
             }
             if (k == 0) {
                 extra.seen(0, 0, n_draft);
-                if (!m.forward(&tok, 1, pos, 1, lg.data(), err)) {
+                hy4::Model::SampleSpec ss;
+                if (gpu_samp || gpu_topk) {
+                    ss.temperature = r.temperature;
+                    ss.seed = rng();
+                    ss.n_draft = 0;
+                    ss.top_k = gpu_topk ? r.top_k : 0;
+                }
+                if (!m.forward(&tok, 1, pos, 1, no_lg ? nullptr : lg.data(), err,
+                               (gpu_samp || gpu_topk) ? &ss : nullptr)) {
                     fail = err;
                     ended = true;
                     break;
                 }
                 state.push_back(tok);
-                if (plain_sampling(r)) {
+                if (skip_lg) {
+                    const int t = m.row_top(0);
+                    tok = t >= 0 ? t : 0;
+                } else if (gpu_samp) {
+                    const auto sr = m.row_sample(0);
+                    tok = sr.ok && sr.draw_all >= 0 ? sr.draw_all : 0;
+                } else if (gpu_topk) {
+                    if (m.row_topk(0, gpu_cands))
+                        tok = mm3::sample::draw(mm3::sample::dist_c(std::move(gpu_cands), {}, {}, r, state), rng);
+                    else
+                        tok = 0;
+                } else if (plain_sampling(r)) {
                     wts.of(lg.data(), m.vocab(), r.temperature, m.row_top(0));
                     tok = wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
                 } else {
@@ -1621,7 +1742,16 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
             }
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
-            if (!m.forward(win.data(), k + 1, pos, k + 1, lgw.data(), err)) {
+            hy4::Model::SampleSpec ss;
+            if (gpu_samp || gpu_topk) {
+                ss.temperature = r.temperature;
+                ss.seed = rng();
+                ss.n_draft = k;
+                ss.top_k = gpu_topk ? r.top_k : 0;
+                for (int i = 0; i < k; ++i) ss.drafts[i] = drafts[(size_t) i];
+            }
+            if (!m.forward(win.data(), k + 1, pos, k + 1, no_lg ? nullptr : lgw.data(), err,
+                           (gpu_samp || gpu_topk) ? &ss : nullptr)) {
                 fail = err;
                 ended = true;
                 break;
@@ -1632,7 +1762,76 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
             bool more = true;
             int next = -1;
             const bool plain = plain_sampling(r);
-            for (int i = 0; i <= k && more && plain; ++i) {   // (plain sampling: the rows' weights, no copies)
+            for (int i = 0; i <= k && more && skip_lg; ++i) {
+                const int best = m.row_top(i);
+                if (i == k) {
+                    next = best >= 0 ? best : 0;
+                    break;
+                }
+                const int x = drafts[(size_t) i];
+                if (best != x) {
+                    next = best >= 0 ? best : 0;
+                    break;
+                }
+                ++d_acc;
+                if (in.stop.load()) {
+                    finish = "cancel";
+                    more = false;
+                    break;
+                }
+                if (in_think && x == r.think_end) in_think = false;
+                more = emit(x);
+                state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && gpu_samp; ++i) {
+                const auto sr = m.row_sample(i);
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                if (i == k) {
+                    next = sr.ok && sr.draw_all >= 0 ? sr.draw_all : 0;
+                    break;
+                }
+                const int x = drafts[(size_t) i];
+                if (!(sr.ok && u01(rng) < sr.p_draft)) {
+                    next = sr.ok && sr.draw_skip >= 0 ? sr.draw_skip : 0;
+                    break;
+                }
+                ++d_acc;
+                if (in.stop.load()) {
+                    finish = "cancel";
+                    more = false;
+                    break;
+                }
+                if (in_think && x == r.think_end) in_think = false;
+                more = emit(x);
+                state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && gpu_topk; ++i) {
+                std::vector<std::pair<int, double>> d;
+                if (m.row_topk(i, gpu_cands)) d = mm3::sample::dist_c(std::move(gpu_cands), {}, {}, r, state);
+                else d = {{0, 1.0}};
+                if (i == k) {
+                    next = mm3::sample::draw(d, rng);
+                    break;
+                }
+                const int x = drafts[(size_t) i];
+                double px = 0;
+                for (const auto& [t, q] : d)
+                    if (t == x) px = q;
+                if (!(std::uniform_real_distribution<double>(0.0, 1.0)(rng) < px)) {
+                    next = mm3::sample::draw(d, rng, x);
+                    break;
+                }
+                ++d_acc;
+                if (in.stop.load()) {
+                    finish = "cancel";
+                    more = false;
+                    break;
+                }
+                if (in_think && x == r.think_end) in_think = false;
+                more = emit(x);
+                state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && !no_lg && plain; ++i) {   // (plain sampling: the rows' weights, no copies)
                 wts.of(lgw.data() + (size_t) i * m.vocab(), m.vocab(), r.temperature, m.row_top(i));
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 if (i == k) {
@@ -1654,7 +1853,7 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
                 more = emit(x);
                 state.push_back(x);
             }
-            for (int i = 0; i <= k && more && !plain; ++i) {
+            for (int i = 0; i <= k && more && !no_lg && !plain; ++i) {
                 const auto d = row_dist(lgw.data() + (size_t) i * m.vocab(), m.vocab(), r, state, m.row_top(i));
                 if (i == k) {   // every draft kept: the model's token after them
                     next = mm3::sample::draw(d, rng);
@@ -1757,6 +1956,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
+    const bool abl_default = m.ablating();
+    if (m.ablate_loaded()) std::printf("INFO ablate=1 ablate_default=%d\n", abl_default ? 1 : 0);
     Slots slots(m);
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
     std::printf("READY %lld stop\n", (long long) m.max_ctx());
@@ -1810,7 +2011,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         // (PR2) prompt path, then decode -- same single loop as mainline v1.2.30
-        if (!prefill_step(cs, m, slots, in, lg, err)) continue;
+        if (!prefill_step(cs, m, slots, in, lg, err, abl_default)) continue;
         // (PR2-2b) begin_decode was the old decode_round entry; N=1 calls it once here (same order/values).
         begin_decode(cs, m, lg, counter, n_draft, floor0, n_more, sure, need, la);
         decode_round(cs, m, in, lg, err, counter, eos, n_draft, floor0, n_more, sure, need, la, -1);   // rounds<0 = run to end
@@ -1845,6 +2046,8 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 break;
             }
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
+    const bool abl_default = m.ablating();
+    if (m.ablate_loaded()) std::printf("INFO ablate=1 ablate_default=%d\n", abl_default ? 1 : 0);
     std::printf("INFO parallel=%d\n", N);
     if (std::getenv("MAYA_HY4_SLOT_KEEP"))   // (Slots::start is not run for N>1: the kept conversations are off)
         std::printf("NOTE MAYA_HY4_SLOT_KEEP: off with --parallel N (each conversation holds its own state)\n");
@@ -1966,7 +2169,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             }
             if (!done && !s.begun) {
                 // prefill path: prefix KEEP is off for N>1, so slots.on is false (no put/take).
-                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err)) done = true;   // PF_EARLY: ERR/DONE already printed
+                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default)) done = true;   // PF_EARLY: ERR/DONE already printed
                 else {
                     begin_decode(s.cs, m, s.lg, counter, n_draft, floor0, n_more, sure, need, la);
                     s.begun = true;
@@ -2241,7 +2444,7 @@ bool trial_answer(hy4::Model& m, const std::vector<int>& p, int gen, const Draft
             while (k < (int) drafts.size() && confs[(size_t) k] >= floor) ++k;
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
-            if (!m.forward(win.data(), k + 1, pos, k + 1, lg.data(), err)) return false;
+            if (!m.forward(win.data(), k + 1, pos, k + 1, m.has_row_top() ? nullptr : lg.data(), err)) return false;
             pos += 1;
             int i = 0;
             for (; i < k; ++i) {
@@ -2585,7 +2788,92 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
     return true;
 }
 
-int main(int argc, char** argv) {
+void hy4_terminate_handler() {
+    try {
+        if (const std::exception_ptr e = std::current_exception()) std::rethrow_exception(e);
+        std::fprintf(stderr, "maya-hy4: terminate called without an active exception\n");
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "maya-hy4: terminate: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "maya-hy4: terminate: unknown exception\n");
+    }
+    std::fflush(nullptr);
+    std::_Exit(3);
+}
+
+#if defined(_WIN32)
+void hy4_append_str(char* buf, size_t cap, size_t& pos, const char* s) {
+    while (*s && pos < cap) buf[pos++] = *s++;
+}
+void hy4_append_hex(char* buf, size_t cap, size_t& pos, uint64_t val, int digits) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (int i = digits - 1; i >= 0 && pos < cap; --i) {
+        buf[pos++] = hex[(val >> (i * 4)) & 0xFu];
+    }
+}
+LONG WINAPI hy4_unhandled_exception(EXCEPTION_POINTERS* ep) {
+    char buf[160];
+    size_t pos = 0;
+    const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0u;
+    const uint64_t addr = (ep && ep->ExceptionRecord) ? (uint64_t) (uintptr_t) ep->ExceptionRecord->ExceptionAddress : 0u;
+    hy4_append_str(buf, sizeof(buf), pos, "maya-hy4: fatal unhandled exception 0x");
+    hy4_append_hex(buf, sizeof(buf), pos, (uint64_t) code, 8);
+    hy4_append_str(buf, sizeof(buf), pos, " at 0x");
+    hy4_append_hex(buf, sizeof(buf), pos, addr, (int) (sizeof(void*) * 2));
+    hy4_append_str(buf, sizeof(buf), pos, "\n");
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, buf, (DWORD) pos, &written, nullptr);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#else
+void hy4_write_stderr_raw(const char* s) {
+    size_t n = 0;
+    while (s[n] != '\0') ++n;
+    while (n > 0) {
+        const ssize_t w = ::write(2, s, n);
+        if (w <= 0) break;
+        s += w;
+        n -= (size_t) w;
+    }
+}
+void hy4_crash_signal(int sig) {
+    switch (sig) {
+        case SIGSEGV: hy4_write_stderr_raw("maya-hy4: fatal signal SIGSEGV (11)\n"); break;
+        case SIGABRT: hy4_write_stderr_raw("maya-hy4: fatal signal SIGABRT (6)\n"); break;
+        case SIGFPE:  hy4_write_stderr_raw("maya-hy4: fatal signal SIGFPE (8)\n"); break;
+#ifdef SIGBUS
+        case SIGBUS:  hy4_write_stderr_raw("maya-hy4: fatal signal SIGBUS (7)\n"); break;
+#endif
+        default:      hy4_write_stderr_raw("maya-hy4: fatal signal\n"); break;
+    }
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+#endif
+
+void install_crash_handlers() {
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::set_terminate(hy4_terminate_handler);
+#if defined(_WIN32)
+    SetUnhandledExceptionFilter(hy4_unhandled_exception);
+#else
+    struct sigaction sa{};
+    sa.sa_handler = hy4_crash_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+#ifdef SIGBUS
+    sigaction(SIGBUS, &sa, nullptr);
+#endif
+#endif
+}
+
+int hy4_main_impl(int argc, char** argv) {
     hy4::Options o;
     std::string ids_arg, kld;
     int gen = 0, chunks = 0;
@@ -2735,6 +3023,41 @@ int main(int argc, char** argv) {
             }
             o.kv = v == "auto" ? -1 : v == "q8" ? 1 : v == "nvfp4" ? 2 : v == "rq4" ? 3 : 0;
         }
+        else if (a == "--ablate") {
+            o.ablate = next();
+            if (o.ablate.empty()) {
+                std::fprintf(stderr, "--ablate needs a file (a control vector GGUF)\n");
+                return 2;
+            }
+        }
+        else if (a == "--ablate-layer") {
+            const std::string v = next();
+            char* end = nullptr;
+            const long long x = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || x < 1 || x > 4096) {
+                std::fprintf(stderr, "--ablate-layer: an integer from 1 to 4096\n");
+                return 2;
+            }
+            o.ablate_layer = (int) x;
+        }
+        else if (a == "--ablate-scale") {
+            const std::string v = next();
+            char* end = nullptr;
+            const double x = std::strtod(v.c_str(), &end);
+            if (v.empty() || end != v.c_str() + v.size() || !std::isfinite(x) || !(x >= 1e-6) || x > 1e6) {
+                std::fprintf(stderr, "--ablate-scale: a positive finite number\n");
+                return 2;
+            }
+            o.ablate_scale = (float) x;
+        }
+        else if (a == "--ablate-default") {
+            const std::string v = next();
+            if (v != "on" && v != "off" && v != "1" && v != "0") {
+                std::fprintf(stderr, "--ablate-default: on or off\n");
+                return 2;
+            }
+            o.ablate_default = v == "on" || v == "1";
+        }
         else if (a == "--encode-image") enc_rgb = next();
         else if (a == "--size") enc_size = next();
         else if (a == "--dump-image") enc_out = next();
@@ -2743,6 +3066,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
         }
+    }
+    if (o.ablate.empty() && (o.ablate_layer != 0 || o.ablate_scale != 0.0f)) {
+        std::fprintf(stderr, "%s without --ablate FILE: nothing to project out\n",
+                     o.ablate_layer != 0 ? "--ablate-layer" : "--ablate-scale");
+        return 2;
     }
     if (o.pack.empty()) {
         std::fprintf(stderr, "usage: maya-hy4 --pack <model>/maya-hy4 (--ids @file [--gen N] | --kld ref.kld)\n");
@@ -2768,7 +3096,8 @@ int main(int argc, char** argv) {
     {
         static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
-                                      "--trace", "--images", "--kld-save", "--profile-out"};
+                                      "--trace", "--images", "--kld-save", "--profile-out",
+                                      "--ablate", "--ablate-layer", "--ablate-scale", "--ablate-default"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {
@@ -2885,7 +3214,7 @@ int main(int argc, char** argv) {
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
             const double tb = now();
-            if (!m.forward(win.data(), k + 1, pos, k + 1, lw.data(), err)) {
+            if (!m.forward(win.data(), k + 1, pos, k + 1, m.has_row_top() ? nullptr : lw.data(), err)) {
                 std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
                 return 1;
             }
@@ -2964,4 +3293,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "\n");
     }
     return 0;
+}
+
+int main(int argc, char** argv) {
+    install_crash_handlers();
+    try {
+        return hy4_main_impl(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "maya-hy4: fatal exception: %s\n", e.what());
+        std::fflush(stderr);
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "maya-hy4: fatal unknown exception\n");
+        std::fflush(stderr);
+        return 1;
+    }
 }
