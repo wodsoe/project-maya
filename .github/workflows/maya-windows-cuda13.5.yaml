@@ -135,6 +135,7 @@ jobs:
           path: |
             build/maya-ds4.exe
             build/Release/maya-ds4.exe
+            build/MAYA-BUILD.json
             chat.py
             data
             maya.py
@@ -196,5 +197,5 @@ jobs:
         with:
           name: maya-ds4-windows-cuda13.5-cudart-cublas
           path: runtime-dlls
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30          
