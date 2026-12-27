@@ -19,7 +19,7 @@ on:
         description: "Parallel compile jobs (GitHub windows runner has only 7 GB RAM; CUDA needs low parallelism)"
         type: choice
         options: ["2", "1", "4"]
-        default: "2"
+        default: "4"
   push:
     branches: ["main"]
   pull_request:
