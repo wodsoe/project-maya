@@ -135,7 +135,7 @@ jobs:
           path: |
             build/maya-ds4.exe
             build/Release/maya-ds4.exe
-            build/*.json
+            build/*build.json
             chat.py
             data
             maya.py
